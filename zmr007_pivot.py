@@ -122,7 +122,7 @@ class Config:
     plant_high: str = "9000"
     period_low: str = field(default_factory=default_ytd_start_month)
     period_high: str = field(default_factory=default_previous_month)
-    material_types: tuple[str, ...] = ("VERP",)
+    material_types: tuple[str, ...] = ("VERP", "ROH", "ZSTR", "HALB", "ZEMP")
     base_output_path: Path = field(default_factory=detect_default_output_path)
 
     # Timeout settings (seconds)
@@ -192,7 +192,7 @@ class Config:
             plant_high=str(data.get("plant_high") or defaults.plant_high).strip(),
             period_low=defaults.period_low,
             period_high=defaults.period_high,
-            material_types=materials or ("VERP",),
+            material_types=materials or defaults.material_types,
             base_output_path=Path(
                 data.get("base_output_path") or defaults.base_output_path
             ),
@@ -861,12 +861,21 @@ def _set_page_filter(pivot, field_names: tuple[str, ...], item_names: tuple[str,
     else:
         field_obj.EnableMultiplePageItems = True
         matched_set = set(matched)
+        # 1차로 표시 대상을 먼저 활성화해 마지막 표시 항목 숨김 오류를 방지
         for idx in range(1, field_obj.PivotItems().Count + 1):
             item = field_obj.PivotItems(idx)
-            try:
-                item.Visible = str(item.Name) in matched_set
-            except Exception:
-                pass
+            if str(item.Name) in matched_set:
+                try:
+                    item.Visible = True
+                except Exception:
+                    pass
+        for idx in range(1, field_obj.PivotItems().Count + 1):
+            item = field_obj.PivotItems(idx)
+            if str(item.Name) not in matched_set:
+                try:
+                    item.Visible = False
+                except Exception:
+                    pass
 
     return field_obj
 
