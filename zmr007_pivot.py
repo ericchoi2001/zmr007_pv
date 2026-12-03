@@ -43,11 +43,22 @@ RELATIVE_ONEDRIVE_SUBPATH = Path(
 
 
 def default_previous_month(today: date | None = None) -> str:
-    """기본 조회 월(전월 YYYY-MM)을 반환한다."""
+    """기본 조회 종료월(전월 YYYY-MM)을 반환한다."""
     ref = today or date.today()
     if ref.month == 1:
         return f"{ref.year - 1}-12"
     return f"{ref.year}-{ref.month - 1:02d}"
+
+
+def default_ytd_start_month(today: date | None = None) -> str:
+    """기본 조회 시작월(전월이 속한 연도의 1월, YYYY-01)을 반환한다.
+
+    2~12월 실행 시 올해 1월, 1월 실행 시(전월이 전년도 12월) 전년도 1월을 반환해
+    시작월 > 종료월 역전을 방지한다.
+    """
+    ref = today or date.today()
+    target_year = ref.year - 1 if ref.month == 1 else ref.year
+    return f"{target_year}-01"
 
 
 def default_current_month(today: date | None = None) -> str:
@@ -108,8 +119,8 @@ class Config:
     sap_system_name: str = "ERP Production System [PRD]"
     tcode: str = "ZMR007"
     plant_low: str = "1000"
-    plant_high: str = "1000"
-    period_low: str = field(default_factory=default_previous_month)
+    plant_high: str = "9000"
+    period_low: str = field(default_factory=default_ytd_start_month)
     period_high: str = field(default_factory=default_previous_month)
     material_types: tuple[str, ...] = ("VERP",)
     base_output_path: Path = field(default_factory=detect_default_output_path)
@@ -141,14 +152,13 @@ class Config:
         return month if 1 <= month <= 12 else None
 
     def to_dict(self) -> dict:
+        # 조회 기간은 매월 실행 시점 기준(1월~전월)으로 자동 계산되도록 영구 저장에서 제외
         return {
             "saplogon_path": str(self.saplogon_path),
             "sap_system_name": self.sap_system_name,
             "tcode": self.tcode,
             "plant_low": self.plant_low,
             "plant_high": self.plant_high,
-            "period_low": self.period_low,
-            "period_high": self.period_high,
             "material_types": list(self.material_types),
             "base_output_path": str(self.base_output_path),
         }
@@ -180,8 +190,8 @@ class Config:
             tcode=str(data.get("tcode") or defaults.tcode).strip(),
             plant_low=str(data.get("plant_low") or defaults.plant_low).strip(),
             plant_high=str(data.get("plant_high") or defaults.plant_high).strip(),
-            period_low=str(data.get("period_low") or defaults.period_low).strip(),
-            period_high=str(data.get("period_high") or defaults.period_high).strip(),
+            period_low=defaults.period_low,
+            period_high=defaults.period_high,
             material_types=materials or ("VERP",),
             base_output_path=Path(
                 data.get("base_output_path") or defaults.base_output_path
