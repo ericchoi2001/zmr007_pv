@@ -294,14 +294,24 @@ def _ensure_pywin32() -> None:
 # ==================================================
 # SAP SESSION / CONNECTION
 # ==================================================
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
 def _is_process_running(image_name: str) -> bool:
-    result = subprocess.run(
-        ["tasklist", "/FI", f"IMAGENAME eq {image_name}", "/NH"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return image_name.lower() in result.stdout.lower()
+    try:
+        result = subprocess.run(
+            ["tasklist", "/FI", f"IMAGENAME eq {image_name}", "/NH"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            creationflags=_NO_WINDOW,
+            timeout=10,
+            check=False,
+        )
+        raw_stdout = result.stdout or b""
+        return image_name.lower().encode("ascii", errors="ignore") in raw_stdout.lower()
+    except Exception:
+        return False
 
 
 def close_existing_sap_sessions(timeout: int = 20) -> None:
@@ -347,8 +357,10 @@ def close_existing_sap_sessions(timeout: int = 20) -> None:
     # 충돌 방지를 위해 잔여 saplogon.exe 프로세스 강제 종료
     subprocess.run(
         ["taskkill", "/F", "/IM", "saplogon.exe"],
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        creationflags=_NO_WINDOW,
         check=False,
     )
 
