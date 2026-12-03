@@ -24,6 +24,7 @@ from zmr007_pivot import (  # noqa: E402
     Config,
     default_current_month,
     default_previous_month,
+    default_ytd_start_month,
     load_config,
     logger,
     run_pipeline,
@@ -143,10 +144,13 @@ class Zmr007App:
             side=tk.LEFT
         )
         ttk.Button(
-            period_box, text="전월 설정", width=9, command=self._set_prev_month
+            period_box, text="1월~전월", width=9, command=self._set_ytd_period
         ).pack(side=tk.LEFT, padx=(10, 4))
         ttk.Button(
-            period_box, text="당월 설정", width=9, command=self._set_curr_month
+            period_box, text="전월 단월", width=9, command=self._set_prev_month
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(
+            period_box, text="당월", width=7, command=self._set_curr_month
         ).pack(side=tk.LEFT)
 
         ttk.Label(query_frame, text="플랜트 (LOW ~ HIGH)").grid(
@@ -306,6 +310,10 @@ class Zmr007App:
             )
             if not self._running:
                 self.btn_open_result.config(state=tk.DISABLED)
+
+    def _set_ytd_period(self) -> None:
+        self.var_period_low.set(default_ytd_start_month())
+        self.var_period_high.set(default_previous_month())
 
     def _set_prev_month(self) -> None:
         m = default_previous_month()
