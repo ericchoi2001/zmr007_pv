@@ -9,6 +9,7 @@ import queue
 import sys
 import threading
 import tkinter as tk
+import traceback
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
@@ -388,7 +389,7 @@ class Zmr007App:
             result_file = run_pipeline(cfg)
             self.root.after(0, lambda: self._on_run_success(result_file))
         except Exception as err:
-            logger.error("작업 실패: %s", err)
+            logger.error("작업 실패: %s\n%s", err, traceback.format_exc())
             err_msg = str(err)
             self.root.after(0, lambda: self._on_run_error(err_msg))
 
