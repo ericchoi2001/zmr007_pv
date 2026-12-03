@@ -793,6 +793,17 @@ def _hidden_excel_session(file_path: Path) -> Iterator[tuple]:
         time.sleep(1.0)
 
 
+def _flag_com_methods(obj, *method_names: str) -> None:
+    """Late-bound win32com(dynamic)에서 메서드를 프로퍼티로 오판하는 OLE 0x800a01a8 오류를 방지한다."""
+    flag_fn = getattr(obj, "_FlagAsMethod", None)
+    if callable(flag_fn):
+        for name in method_names:
+            try:
+                flag_fn(name)
+            except Exception:
+                pass
+
+
 def _col_letter(col_num: int) -> str:
     result = ""
     while col_num:
@@ -1042,6 +1053,13 @@ def build_verp_pivots(config: Config) -> None:
         main_pivot = cache.CreatePivotTable(
             TableDestination=pv_ws.Range("A5"), TableName="PV_MAIN"
         )
+        _flag_com_methods(
+            main_pivot,
+            "AddDataField",
+            "RowAxisLayout",
+            "RepeatAllLabels",
+            "RefreshTable",
+        )
         _set_page_filter(main_pivot, ("자재 유형", "자재유형"), config.material_types)
         _get_pivot_field(main_pivot, "자재 그룹").Orientation = XL_PAGE_FIELD
         _get_pivot_field(main_pivot, "자재 그룹 내역").Orientation = XL_PAGE_FIELD
@@ -1070,6 +1088,13 @@ def build_verp_pivots(config: Config) -> None:
         latest_pivot = cache.CreatePivotTable(
             TableDestination=latest_ws.Range("A4"),
             TableName=f"PV_MONTH_{latest_month:02d}",
+        )
+        _flag_com_methods(
+            latest_pivot,
+            "AddDataField",
+            "RowAxisLayout",
+            "RepeatAllLabels",
+            "RefreshTable",
         )
         _set_page_filter(latest_pivot, ("자재 유형", "자재유형"), config.material_types)
         _get_pivot_field(latest_pivot, "자재 그룹 내역").Orientation = XL_PAGE_FIELD
