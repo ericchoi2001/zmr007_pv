@@ -1,0 +1,670 @@
+# -*- coding: utf-8 -*-
+# ==================================================
+# CONFIG
+# ==================================================
+SAPLOGON_PATH = r"C:\Program Files (x86)\SAP\FrontEnd\SAPgui\saplogon.exe"
+SAP_SYSTEM_NAME = "ERP Production System [PRD]"
+TCODE = "ZMR007"
+PLANT_LOW = "1000"
+PLANT_HIGH = "1000"
+PERIOD_LOW = "2026-01"
+PERIOD_HIGH = "2026-01"
+MATERIAL_TYPES = ["VERP"]
+BASE_OUTPUT_PATH = (
+    r"C:\Users\7370\OneDrive - Anheuser-Busch InBev"
+    r"\APAC EA Proc. & Sust_ - General"
+    r"\DIRECT\05- Routine Calendar"
+    r"\08. Closing Routine"
+    r"\입고내역 집계표 (ZMR007)"
+)
+
+# ==================================================
+# IMPORT / CONSTANTS
+# ==================================================
+import os
+import time
+import subprocess
+import win32com.client
+
+XL_TO_LEFT = -4159
+XL_UP = -4162
+XL_DATABASE = 1
+XL_ROW_FIELD = 1
+XL_COLUMN_FIELD = 2
+XL_PAGE_FIELD = 3
+XL_SUM = -4157
+
+PERIOD_LOW_YYYYMM = PERIOD_LOW.replace("-", "")
+PERIOD_HIGH_YYYYMM = PERIOD_HIGH.replace("-", "")
+EXPORT_FILENAME = f"입고내역집계표({PERIOD_LOW_YYYYMM} {PERIOD_HIGH_YYYYMM}).xlsx"
+FULL_EXPORT_FILE = os.path.join(BASE_OUTPUT_PATH, EXPORT_FILENAME)
+
+
+# ==================================================
+# SAP SESSION / PROCESS CLEANUP
+# ==================================================
+def close_existing_sap_sessions(timeout=20):
+    """Close all existing SAP GUI sessions, then terminate a remaining SAP Logon process."""
+    print("기존 SAP 세션 정리 시작")
+
+    try:
+        sap_gui_auto = win32com.client.GetObject("SAPGUI")
+        application = sap_gui_auto.GetScriptingEngine
+
+        for conn_index in range(application.Children.Count - 1, -1, -1):
+            try:
+                connection = application.Children(conn_index)
+                for session_index in range(connection.Children.Count - 1, -1, -1):
+                    try:
+                        old_session = connection.Children(session_index)
+                        old_session.findById("wnd[0]").close()
+                        time.sleep(0.5)
+
+                        # Standard logoff confirmation dialog, if displayed.
+                        for button_id in (
+                            "wnd[1]/usr/btnSPOP-OPTION1",
+                            "wnd[1]/usr/btnSPOP-OPTION2",
+                        ):
+                            try:
+                                old_session.findById(button_id).press()
+                                break
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+    except Exception:
+        # SAP GUI is not currently running or scripting engine is unavailable.
+        pass
+
+    end_time = time.time() + timeout
+    while time.time() < end_time:
+        try:
+            sap_gui_auto = win32com.client.GetObject("SAPGUI")
+            application = sap_gui_auto.GetScriptingEngine
+            if application.Children.Count == 0:
+                break
+        except Exception:
+            break
+        time.sleep(1)
+
+    # Remove a remaining SAP Logon shell so the next connection starts cleanly.
+    subprocess.run(
+        ["taskkill", "/F", "/IM", "saplogon.exe"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    time.sleep(3)
+    print("기존 SAP 세션 정리 완료")
+
+
+# ==================================================
+# SAP CONNECT
+# ==================================================
+def connect_sap():
+    close_existing_sap_sessions()
+
+    print("SAP Logon 실행")
+    subprocess.Popen(SAPLOGON_PATH)
+
+    sap_gui_auto = None
+    application = None
+    for _ in range(30):
+        try:
+            sap_gui_auto = win32com.client.GetObject("SAPGUI")
+            application = sap_gui_auto.GetScriptingEngine
+            break
+        except Exception:
+            time.sleep(1)
+
+    if application is None:
+        raise RuntimeError("SAP GUI Scripting Engine 연결 실패")
+
+    connection = application.OpenConnection(SAP_SYSTEM_NAME, True)
+    print("SAP 로그인 대기")
+
+    for _ in range(90):
+        try:
+            if connection.Children.Count > 0:
+                session = connection.Children(connection.Children.Count - 1)
+                session.findById("wnd[0]")
+                if not session.Busy:
+                    print("SAP 연결 완료")
+                    return session
+        except Exception:
+            pass
+        time.sleep(1)
+
+    raise RuntimeError("SAP Session 생성 실패")
+
+
+def wait_for_sap_control(session, control_id, timeout=30):
+    """Wait until an SAP GUI control exists and the session is no longer busy."""
+    end_time = time.time() + timeout
+    last_error = None
+
+    while time.time() < end_time:
+        try:
+            if not session.Busy:
+                return session.findById(control_id)
+        except Exception as error:
+            last_error = error
+        time.sleep(0.5)
+
+    try:
+        screen_title = session.findById("wnd[0]").Text
+    except Exception:
+        screen_title = "Unknown"
+
+    raise RuntimeError(
+        f"SAP 컨트롤을 찾지 못했습니다: {control_id}\n"
+        f"현재 화면: {screen_title}\n"
+        f"마지막 오류: {last_error}"
+    )
+
+
+# ==================================================
+# SAP DOWNLOAD
+# ==================================================
+def download_zmr007(session):
+    session.findById("wnd[0]").maximize()
+    session.findById("wnd[0]/tbar[0]/okcd").text = f"/N{TCODE}"
+    session.findById("wnd[0]").sendVKey(0)
+
+    # Do not rely on a fixed sleep. Confirm that the ZMR007 selection screen exists.
+    wait_for_sap_control(session, "wnd[0]/usr/ctxtP_WERKS-LOW", timeout=30)
+
+    session.findById("wnd[0]/usr/ctxtP_WERKS-LOW").text = PLANT_LOW
+    session.findById("wnd[0]/usr/ctxtP_WERKS-HIGH").text = PLANT_HIGH
+    session.findById("wnd[0]/usr/ctxtS_PSPMON-LOW").text = PERIOD_LOW
+    session.findById("wnd[0]/usr/ctxtS_PSPMON-HIGH").text = PERIOD_HIGH
+    session.findById("wnd[0]/usr/btn%_S_MTART_%_APP_%-VALU_PUSH").press()
+
+    wait_for_sap_control(session, "wnd[1]/tbar[0]/btn[8]", timeout=15)
+    table_path = (
+        "wnd[1]/usr/tabsTAB_STRIP/tabpSIVA/"
+        "ssubSCREEN_HEADER:SAPLALDB:3010/"
+        "tblSAPLALDBSINGLE/"
+    )
+
+    for row, material_type in enumerate(MATERIAL_TYPES):
+        session.findById(
+            table_path + f"ctxtRSCSEL_255-SLOW_I[1,{row}]"
+        ).text = material_type
+
+    session.findById("wnd[1]/tbar[0]/btn[8]").press()
+    session.findById("wnd[0]").sendVKey(8)
+    print("조회 실행")
+
+    alv = wait_for_sap_control(
+        session,
+        "wnd[0]/usr/cntlCON/shellcont/shell",
+        timeout=120,
+    )
+    alv.pressToolbarContextButton("&MB_EXPORT")
+    time.sleep(1)
+    alv.selectContextMenuItem("&XXL")
+
+    wait_for_sap_control(session, "wnd[1]/usr/ctxtDY_PATH", timeout=30)
+    os.makedirs(BASE_OUTPUT_PATH, exist_ok=True)
+    session.findById("wnd[1]/usr/ctxtDY_PATH").text = BASE_OUTPUT_PATH
+    session.findById("wnd[1]/usr/ctxtDY_FILENAME").text = EXPORT_FILENAME
+    session.findById("wnd[1]/tbar[0]/btn[0]").press()
+    print("SAP 파일 저장 요청 완료")
+
+
+# ==================================================
+# SAP가 자동으로 연 대상 통합문서를 먼저 닫기
+# ==================================================
+def close_sap_opened_workbook(timeout=120):
+    print("SAP가 자동으로 연 Excel 즉시 닫기 대기")
+    start = time.time()
+    target_path = os.path.normcase(os.path.abspath(FULL_EXPORT_FILE))
+
+    while time.time() - start <= timeout:
+        try:
+            excel = win32com.client.GetActiveObject("Excel.Application")
+            for index in range(excel.Workbooks.Count, 0, -1):
+                wb = excel.Workbooks(index)
+                wb_name = str(wb.Name).lower()
+                try:
+                    wb_path = os.path.normcase(os.path.abspath(wb.FullName))
+                except Exception:
+                    wb_path = ""
+
+                if wb_name == EXPORT_FILENAME.lower() or wb_path == target_path:
+                    print(f"SAP 자동 실행 파일 닫기: {wb.Name}")
+                    wb.Close(SaveChanges=True)
+                    time.sleep(2)
+                    return True
+        except Exception:
+            pass
+        time.sleep(0.5)
+
+    print("경고: SAP가 자동으로 연 대상 통합문서를 찾지 못했습니다.")
+    return False
+
+
+# ==================================================
+# FILE READY / RELEASE
+# ==================================================
+def wait_for_export_file(timeout=180):
+    print("파일 생성 완료 대기")
+    start = time.time()
+    previous_size = -1
+    stable_count = 0
+
+    while time.time() - start <= timeout:
+        if os.path.exists(FULL_EXPORT_FILE):
+            try:
+                current_size = os.path.getsize(FULL_EXPORT_FILE)
+                if current_size > 0 and current_size == previous_size:
+                    stable_count += 1
+                else:
+                    stable_count = 0
+                previous_size = current_size
+
+                if stable_count >= 2:
+                    print("파일 생성 완료 확인")
+                    return
+            except OSError:
+                pass
+        time.sleep(1)
+
+    raise TimeoutError(f"SAP 출력 파일 생성 실패: {FULL_EXPORT_FILE}")
+
+
+def wait_excel_release(timeout=180):
+    print("파일 잠금 해제 대기")
+    start = time.time()
+
+    while time.time() - start <= timeout:
+        excel = None
+        wb = None
+        try:
+            excel = win32com.client.DispatchEx("Excel.Application")
+            excel.Visible = False
+            excel.DisplayAlerts = False
+            excel.ScreenUpdating = False
+            excel.EnableEvents = False
+            wb = excel.Workbooks.Open(
+                FULL_EXPORT_FILE,
+                UpdateLinks=0,
+                ReadOnly=False,
+                IgnoreReadOnlyRecommended=True,
+                AddToMru=False,
+            )
+            if wb.ReadOnly:
+                raise PermissionError("파일이 읽기 전용으로 열렸습니다.")
+
+            wb.Close(SaveChanges=False)
+            wb = None
+            excel.Quit()
+            excel = None
+            print("파일 잠금 해제 확인")
+            return
+        except Exception:
+            if wb is not None:
+                try:
+                    wb.Close(SaveChanges=False)
+                except Exception:
+                    pass
+            if excel is not None:
+                try:
+                    excel.Quit()
+                except Exception:
+                    pass
+            time.sleep(2)
+
+    raise TimeoutError("Excel 파일 잠금 해제 실패")
+
+
+# ==================================================
+# EXCEL BACKGROUND PROCESSING / PIVOT
+# ==================================================
+def col_letter(col_num):
+    result = ""
+    while col_num:
+        col_num, remainder = divmod(col_num - 1, 26)
+        result = chr(65 + remainder) + result
+    return result
+
+
+def normalize_field_name(value):
+    return "".join(str(value).split()).lower()
+
+
+def get_pivot_field(pivot, *candidate_names):
+    """Return a PivotField after matching names with spaces removed."""
+    wanted = {normalize_field_name(name) for name in candidate_names}
+    for index in range(1, pivot.PivotFields().Count + 1):
+        field = pivot.PivotFields(index)
+        if normalize_field_name(field.Name) in wanted:
+            return field
+    raise RuntimeError(f"피벗 필드를 찾을 수 없습니다: {candidate_names}")
+
+
+def set_page_filter(pivot, field_names, item_name):
+    field = get_pivot_field(pivot, *field_names)
+    field.Orientation = XL_PAGE_FIELD
+    field.ClearAllFilters()
+
+    item_exists = False
+    for index in range(1, field.PivotItems().Count + 1):
+        if str(field.PivotItems(index).Name).strip().upper() == str(item_name).strip().upper():
+            item_name = field.PivotItems(index).Name
+            item_exists = True
+            break
+
+    if item_exists:
+        field.CurrentPage = item_name
+    else:
+        print(f"필터 항목 없음 - {field.Name}: {item_name}; 전체 항목으로 유지")
+    return field
+
+
+def set_latest_month_only(month_field, latest_month):
+    """Keep only the latest month visible while retaining Month as a column field."""
+    month_field.ClearAllFilters()
+    month_field.Orientation = XL_COLUMN_FIELD
+    month_field.Position = 1
+    target = str(int(latest_month))
+
+    matching_item = None
+    for index in range(1, month_field.PivotItems().Count + 1):
+        item = month_field.PivotItems(index)
+        name = str(item.Name).strip()
+        if name in {target, f"{target}.0", f"{int(latest_month):02d}"}:
+            matching_item = item
+            break
+
+    if matching_item is None:
+        raise RuntimeError(f"최종 월 {latest_month} 항목을 피벗에서 찾을 수 없습니다.")
+
+    matching_item.Visible = True
+    for index in range(1, month_field.PivotItems().Count + 1):
+        item = month_field.PivotItems(index)
+        if item.Name != matching_item.Name and str(item.Name) != "(blank)":
+            try:
+                item.Visible = False
+            except Exception:
+                pass
+
+
+def configure_pivot_layout(pivot, repeat_labels=True, row_grand=True):
+    # Match the attached workbook: tabular form, no subtotals, Light 16 style.
+    pivot.RowAxisLayout(1)  # xlTabularRow
+    if repeat_labels:
+        pivot.RepeatAllLabels(2)  # xlRepeatLabels
+    pivot.RowGrand = row_grand
+    pivot.ColumnGrand = True
+    pivot.TableStyle2 = "PivotStyleLight16"
+    pivot.ShowTableStyleRowHeaders = True
+    pivot.ShowTableStyleColumnHeaders = True
+    pivot.ShowTableStyleRowStripes = False
+    pivot.ShowTableStyleColumnStripes = False
+
+    for index in range(1, pivot.RowFields.Count + 1):
+        field = pivot.RowFields(index)
+        field.Subtotals = (False,) * 12
+
+
+def delete_blank_category_sheets(wb, protected_names):
+    """Delete only completely blank category sheets; populated sheets are preserved."""
+    for index in range(wb.Worksheets.Count, 0, -1):
+        ws = wb.Worksheets(index)
+        if ws.Name.lower() in protected_names:
+            continue
+        try:
+            used = ws.UsedRange
+            is_blank = used.Cells.Count == 1 and used.Cells(1, 1).Value in (None, "")
+            if is_blank:
+                ws.Delete()
+        except Exception:
+            pass
+
+
+def create_verp_workbook():
+    print("숨김 Excel에서 RAW / PV / 최종 월 PV 작업 시작")
+    excel = None
+    wb = None
+
+    try:
+        excel = win32com.client.DispatchEx("Excel.Application")
+        excel.Visible = False
+        excel.DisplayAlerts = False
+        excel.ScreenUpdating = False
+        excel.EnableEvents = False
+        excel.AskToUpdateLinks = False
+
+        try:
+            wb = excel.Workbooks.Open(
+                FULL_EXPORT_FILE,
+                UpdateLinks=0,
+                ReadOnly=False,
+                IgnoreReadOnlyRecommended=True,
+                AddToMru=False,
+            )
+            if wb.ReadOnly:
+                raise PermissionError("대상 파일이 읽기 전용으로 열렸습니다.")
+        except Exception as error:
+            raise RuntimeError(
+                "Excel 파일을 편집 모드로 열 수 없습니다. "
+                "해당 파일이 열려 있다면 닫은 후 다시 실행하세요.\n"
+                f"파일: {FULL_EXPORT_FILE}"
+            ) from error
+
+        # Reuse mode may open a workbook that already contains pivot sheets.
+        # Always locate the RAW sheet by name instead of assuming it is sheet 1.
+        raw_ws = None
+        for index in range(1, wb.Worksheets.Count + 1):
+            candidate = wb.Worksheets(index)
+            if str(candidate.Name).strip().lower() == "raw":
+                raw_ws = candidate
+                break
+        if raw_ws is None:
+            raw_ws = wb.Worksheets(1)
+            raw_ws.Name = "raw"
+
+        # A fresh SAP export has headers in row 1. A previously processed file
+        # already has the subtotal row in row 1 and headers in row 2.
+        header_row = None
+        header_map = {}
+        for candidate_row in (2, 1):
+            candidate_last_col = raw_ws.Cells(
+                candidate_row, raw_ws.Columns.Count
+            ).End(XL_TO_LEFT).Column
+            candidate_map = {}
+            for col in range(1, candidate_last_col + 1):
+                value = raw_ws.Cells(candidate_row, col).Value
+                if value is not None:
+                    candidate_map[normalize_field_name(value)] = col
+            if (
+                normalize_field_name("송장확인금액") in candidate_map
+                and normalize_field_name("월") in candidate_map
+            ):
+                header_row = candidate_row
+                header_map = candidate_map
+                break
+
+        if header_row is None:
+            raise RuntimeError("RAW 시트에서 헤더 행을 찾을 수 없습니다.")
+
+        amount_col = header_map[normalize_field_name("송장확인금액")]
+        month_col = header_map[normalize_field_name("월")]
+
+        if header_row == 1:
+            raw_ws.Rows(1).Insert()
+            header_row = 2
+
+        data_start_row = header_row + 1
+        last_row = raw_ws.Cells(raw_ws.Rows.Count, 1).End(XL_UP).Row
+        last_col = raw_ws.Cells(header_row, raw_ws.Columns.Count).End(XL_TO_LEFT).Column
+        last_amount_row = raw_ws.Cells(raw_ws.Rows.Count, amount_col).End(XL_UP).Row
+
+        column_letter = col_letter(amount_col)
+        raw_ws.Cells(1, amount_col - 1).Value = "합계"
+        raw_ws.Cells(1, amount_col).Formula = (
+            f"=SUBTOTAL(9,{column_letter}{data_start_row}:{column_letter}{last_amount_row})"
+        )
+        raw_ws.Cells(1, amount_col).NumberFormat = "#,##0"
+
+        # Do not call Cells(row, col) thousands of times through COM.
+        # Read the complete month column in one COM call. This avoids intermittent
+        # OLE 0x800A01A8 errors caused by repeated access to a stale Range object.
+        month_values = raw_ws.Range(
+            raw_ws.Cells(data_start_row, month_col),
+            raw_ws.Cells(last_row, month_col),
+        ).Value2
+
+        if not isinstance(month_values, tuple):
+            month_values = ((month_values,),)
+
+        valid_months = []
+        for item in month_values:
+            value = item[0] if isinstance(item, tuple) else item
+            try:
+                month_value = int(float(value))
+                if 1 <= month_value <= 12:
+                    valid_months.append(month_value)
+            except (TypeError, ValueError):
+                pass
+
+        if not valid_months:
+            raise RuntimeError("RAW 데이터에서 최종 월을 확인할 수 없습니다.")
+        latest_month = max(valid_months)
+
+        # Remove only prior pivot sheets. Blank category sheets are ignored/removed.
+        for sheet_name in ("pv", "pv_11", f"pv_{latest_month:02d}"):
+            try:
+                wb.Worksheets(sheet_name).Delete()
+            except Exception:
+                pass
+        delete_blank_category_sheets(wb, {"raw", "pv", f"pv_{latest_month:02d}"})
+
+        last_column_letter = col_letter(last_col)
+        escaped_sheet_name = str(raw_ws.Name).replace("'", "''")
+        source_data = f"'{escaped_sheet_name}'!$A$2:${last_column_letter}${last_row}"
+        cache = wb.PivotCaches().Create(SourceType=XL_DATABASE, SourceData=source_data)
+
+        # Main pivot: same arrangement as the attached 'pv' sheet.
+        pv_ws = wb.Worksheets.Add(Before=raw_ws)
+        pv_ws.Name = "pv"
+        pivot = cache.CreatePivotTable(TableDestination=pv_ws.Range("A5"), TableName="PV_MAIN")
+
+        set_page_filter(pivot, ("자재 유형", "자재유형"), "VERP")
+        get_pivot_field(pivot, "자재 그룹").Orientation = XL_PAGE_FIELD
+        get_pivot_field(pivot, "자재 그룹 내역").Orientation = XL_PAGE_FIELD
+
+        month_field = get_pivot_field(pivot, "월")
+        month_field.Orientation = XL_COLUMN_FIELD
+        month_field.Position = 1
+
+        for position, names in enumerate((("자재",), ("내역",)), 1):
+            field = get_pivot_field(pivot, *names)
+            field.Orientation = XL_ROW_FIELD
+            field.Position = position
+
+        pivot.AddDataField(
+            get_pivot_field(pivot, "송장확인수량"),
+            "합계 : 송장확인수량",
+            XL_SUM,
+        )
+        configure_pivot_layout(pivot, repeat_labels=True, row_grand=False)
+        pivot.DataFields(1).NumberFormat = "#,##0"
+        pivot.RefreshTable()
+
+        # Latest-month pivot: same arrangement as the attached 'pv_11' sheet.
+        latest_name = f"pv_{latest_month:02d}"
+        latest_ws = wb.Worksheets.Add(After=pv_ws)
+        latest_ws.Name = latest_name
+        latest_pivot = cache.CreatePivotTable(
+            TableDestination=latest_ws.Range("A4"),
+            TableName=f"PV_MONTH_{latest_month:02d}",
+        )
+
+        set_page_filter(latest_pivot, ("자재 유형", "자재유형"), "VERP")
+        get_pivot_field(latest_pivot, "자재 그룹 내역").Orientation = XL_PAGE_FIELD
+
+        for position, names in enumerate(
+            (("자재",), ("거래처내역", "거래처 내역"), ("내역",)), 1
+        ):
+            field = get_pivot_field(latest_pivot, *names)
+            field.Orientation = XL_ROW_FIELD
+            field.Position = position
+
+        latest_month_field = get_pivot_field(latest_pivot, "월")
+        set_latest_month_only(latest_month_field, latest_month)
+        latest_pivot.AddDataField(
+            get_pivot_field(latest_pivot, "송장확인수량"),
+            "합계 : 송장확인수량",
+            XL_SUM,
+        )
+        configure_pivot_layout(latest_pivot, repeat_labels=True, row_grand=True)
+        latest_pivot.DataFields(1).NumberFormat = "#,##0"
+        latest_pivot.RefreshTable()
+
+        for ws in (pv_ws, latest_ws, raw_ws):
+            ws.Cells.EntireColumn.AutoFit()
+
+        excel.CalculateFull()
+        wb.Save()
+        print(f"RAW / PV / {latest_name} 생성 및 저장 완료")
+    finally:
+        if wb is not None:
+            try:
+                wb.Close(SaveChanges=True)
+            except Exception:
+                pass
+        if excel is not None:
+            try:
+                excel.EnableEvents = True
+                excel.ScreenUpdating = True
+            except Exception:
+                pass
+            try:
+                excel.Quit()
+            except Exception:
+                pass
+        time.sleep(2)
+
+
+# ==================================================
+# MAIN
+# ==================================================
+def main():
+    print("================================")
+    print("ZMR007 DOWNLOAD START")
+    print("================================")
+
+    os.makedirs(BASE_OUTPUT_PATH, exist_ok=True)
+
+    if os.path.isfile(FULL_EXPORT_FILE) and os.path.getsize(FULL_EXPORT_FILE) > 0:
+        # Existing file: skip SAP completely and perform only the Excel work.
+        print("동일 이름의 기존 파일 발견")
+        print("SAP 조회/다운로드를 생략하고 기존 파일의 Excel 작업만 진행합니다.")
+        print(FULL_EXPORT_FILE)
+    else:
+        # No file: run SAP, export the workbook, close SAP-opened Excel,
+        # and wait only until the file has been fully created.
+        print("기존 파일 없음 - SAP 조회 및 Excel 추출을 진행합니다.")
+        session = connect_sap()
+        download_zmr007(session)
+        close_sap_opened_workbook(timeout=120)
+        wait_for_export_file(timeout=180)
+
+    # One Excel open attempt is enough. If the file is genuinely open/locked,
+    # create_verp_workbook() raises an explicit error instead of polling for 180 seconds.
+    create_verp_workbook()
+
+    print("")
+    print("================================")
+    print("작업 완료 - 결과 파일은 열지 않음")
+    print(FULL_EXPORT_FILE)
+    print("================================")
+
+
+if __name__ == "__main__":
+    main()
