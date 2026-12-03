@@ -8,7 +8,9 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -280,6 +282,12 @@ XL_PAGE_FIELD = 3
 XL_SUM = -4157
 XL_TABULAR_ROW = 1
 XL_REPEAT_LABELS = 2
+XL_CALCULATION_AUTOMATIC = -4105
+XL_CALCULATION_MANUAL = -4135
+
+# Excel COM 일시적 참조 끊김 / 서버 바쁨 오류 코드
+# 0x800a01a8 (Object required), RPC_E_CALL_REJECTED, RPC_E_SERVERCALL_RETRYLATER
+TRANSIENT_COM_HRESULTS = {-2146827864, -2147418111, -2147417846}
 
 PIVOT_SHEET_PATTERN = re.compile(r"^pv(_\d{2})?$", re.IGNORECASE)
 
@@ -775,6 +783,10 @@ def _hidden_excel_session(file_path: Path) -> Iterator[tuple]:
             )
             if wb.ReadOnly:
                 raise PermissionError("파일이 읽기 전용으로 열렸습니다.")
+            try:
+                wb.AutoSaveOn = False
+            except Exception:
+                pass
         except Exception as err:
             raise RuntimeError(
                 "Excel 파일을 편집 모드로 열 수 없습니다. "
@@ -814,6 +826,16 @@ def _flag_com_methods(obj, *method_names: str) -> None:
                 pass
 
 
+def _is_transient_com_error(err: Exception) -> bool:
+    hresult = getattr(err, "hresult", None)
+    if hresult in TRANSIENT_COM_HRESULTS:
+        return True
+    args = getattr(err, "args", None)
+    if args and args[0] in TRANSIENT_COM_HRESULTS:
+        return True
+    return False
+
+
 def _col_letter(col_num: int) -> str:
     result = ""
     while col_num:
@@ -826,27 +848,46 @@ def _normalize_name(value: object) -> str:
     return "".join(str(value).split()).lower()
 
 
-def _get_pivot_field(pivot, *candidate_names: str):
+def _get_pivot_field(
+    pivot,
+    header_names: dict[str, str],
+    *candidate_names: str,
+):
+    """헤더 매핑을 우선 사용해 1회 COM 호출로 PivotField를 찾고, 실패 시 전체 순회로 보완한다."""
+    for cand in candidate_names:
+        exact_name = header_names.get(_normalize_name(cand))
+        if exact_name:
+            try:
+                return pivot.PivotFields(exact_name)
+            except Exception:
+                pass
+        try:
+            return pivot.PivotFields(cand)
+        except Exception:
+            pass
+
     wanted = {_normalize_name(name) for name in candidate_names}
-    for idx in range(1, pivot.PivotFields().Count + 1):
-        field_obj = pivot.PivotFields(idx)
+    fields = pivot.PivotFields()
+    for idx in range(1, fields.Count + 1):
+        field_obj = fields.Item(idx)
         if _normalize_name(field_obj.Name) in wanted:
             return field_obj
     raise RuntimeError(f"피벗 필드를 찾을 수 없습니다: {candidate_names}")
 
 
-def _set_page_filter(pivot, field_names: tuple[str, ...], item_names: tuple[str, ...]):
-    field_obj = _get_pivot_field(pivot, *field_names)
-    field_obj.Orientation = XL_PAGE_FIELD
+def _apply_page_filter_items(field_obj, item_names: tuple[str, ...]) -> None:
+    """이미 PAGE_FIELD로 배치된 필드에 자재 유형 필터를 안전하게 적용한다."""
+    _flag_com_methods(field_obj, "ClearAllFilters")
     field_obj.ClearAllFilters()
 
     targets = [str(name).strip().upper() for name in item_names if str(name).strip()]
     if not targets:
-        return field_obj
+        return
 
+    pivot_items = field_obj.PivotItems()
     available: dict[str, str] = {}
-    for idx in range(1, field_obj.PivotItems().Count + 1):
-        actual_name = str(field_obj.PivotItems(idx).Name)
+    for idx in range(1, pivot_items.Count + 1):
+        actual_name = str(pivot_items.Item(idx).Name)
         available[actual_name.strip().upper()] = actual_name
 
     matched = [available[t] for t in targets if t in available]
@@ -854,43 +895,46 @@ def _set_page_filter(pivot, field_names: tuple[str, ...], item_names: tuple[str,
         logger.warning(
             "필터 항목 없음 - %s: %s (전체 항목 유지)", field_obj.Name, item_names
         )
-        return field_obj
+        return
+
+    matched_set = set(matched)
+    # 데이터에 존재하는 모든 항목이 이미 선택 대상이면 불필요한 다중 토글 COM 호출 생략
+    if matched_set == set(available.values()):
+        return
 
     if len(matched) == 1:
         field_obj.CurrentPage = matched[0]
-    else:
-        field_obj.EnableMultiplePageItems = True
-        matched_set = set(matched)
-        # 1차로 표시 대상을 먼저 활성화해 마지막 표시 항목 숨김 오류를 방지
-        for idx in range(1, field_obj.PivotItems().Count + 1):
-            item = field_obj.PivotItems(idx)
-            if str(item.Name) in matched_set:
-                try:
-                    item.Visible = True
-                except Exception:
-                    pass
-        for idx in range(1, field_obj.PivotItems().Count + 1):
-            item = field_obj.PivotItems(idx)
-            if str(item.Name) not in matched_set:
-                try:
-                    item.Visible = False
-                except Exception:
-                    pass
+        return
 
-    return field_obj
+    field_obj.EnableMultiplePageItems = True
+    for idx in range(1, pivot_items.Count + 1):
+        item = pivot_items.Item(idx)
+        if str(item.Name) in matched_set:
+            try:
+                item.Visible = True
+            except Exception:
+                pass
+    for idx in range(1, pivot_items.Count + 1):
+        item = pivot_items.Item(idx)
+        if str(item.Name) not in matched_set:
+            try:
+                item.Visible = False
+            except Exception:
+                pass
 
 
-def _set_latest_month_only(month_field, latest_month: int) -> None:
+def _apply_latest_month_filter(month_field, latest_month: int) -> None:
+    """이미 COLUMN_FIELD로 배치된 월 필드에서 최종 월만 표시한다."""
+    _flag_com_methods(month_field, "ClearAllFilters")
     month_field.ClearAllFilters()
-    month_field.Orientation = XL_COLUMN_FIELD
-    month_field.Position = 1
 
     target = str(int(latest_month))
     target_variants = {target, f"{target}.0", f"{int(latest_month):02d}"}
 
+    pivot_items = month_field.PivotItems()
     matching_item = None
-    for idx in range(1, month_field.PivotItems().Count + 1):
-        item = month_field.PivotItems(idx)
+    for idx in range(1, pivot_items.Count + 1):
+        item = pivot_items.Item(idx)
         if str(item.Name).strip() in target_variants:
             matching_item = item
             break
@@ -899,8 +943,8 @@ def _set_latest_month_only(month_field, latest_month: int) -> None:
         raise RuntimeError(f"최종 월({latest_month}) 항목을 피벗에서 찾을 수 없습니다.")
 
     matching_item.Visible = True
-    for idx in range(1, month_field.PivotItems().Count + 1):
-        item = month_field.PivotItems(idx)
+    for idx in range(1, pivot_items.Count + 1):
+        item = pivot_items.Item(idx)
         if item.Name != matching_item.Name:
             try:
                 item.Visible = False
@@ -920,8 +964,9 @@ def _configure_pivot_layout(pivot, repeat_labels: bool = True, row_grand: bool =
     pivot.ShowTableStyleRowStripes = False
     pivot.ShowTableStyleColumnStripes = False
 
-    for idx in range(1, pivot.RowFields.Count + 1):
-        pivot.RowFields(idx).Subtotals = (False,) * 12
+    row_fields = pivot.RowFields
+    for idx in range(1, row_fields.Count + 1):
+        row_fields.Item(idx).Subtotals = (False,) * 12
 
 
 def _locate_raw_sheet(wb):
@@ -934,17 +979,31 @@ def _locate_raw_sheet(wb):
     return raw_ws
 
 
-def _detect_header(raw_ws) -> tuple[int, dict[str, int]]:
+def _detect_header(raw_ws) -> tuple[int, dict[str, int], dict[str, str]]:
+    """헤더 행, 정규화명->컬럼번호, 정규화명->원본헤더명 매핑을 단일 Range 조회로 추출한다."""
     required = {_normalize_name("송장확인금액"), _normalize_name("월")}
     for candidate_row in (2, 1):
         last_col = raw_ws.Cells(candidate_row, raw_ws.Columns.Count).End(XL_TO_LEFT).Column
+        if last_col < 1:
+            continue
+        raw_vals = raw_ws.Range(
+            raw_ws.Cells(candidate_row, 1),
+            raw_ws.Cells(candidate_row, last_col),
+        ).Value2
+        if isinstance(raw_vals, tuple):
+            row_cells = raw_vals[0] if isinstance(raw_vals[0], tuple) else raw_vals
+        else:
+            row_cells = (raw_vals,)
+
         header_map: dict[str, int] = {}
-        for col in range(1, last_col + 1):
-            val = raw_ws.Cells(candidate_row, col).Value
-            if val is not None:
-                header_map[_normalize_name(val)] = col
+        header_names: dict[str, str] = {}
+        for col, val in enumerate(row_cells, 1):
+            if val is not None and str(val).strip():
+                norm = _normalize_name(val)
+                header_map[norm] = col
+                header_names[norm] = str(val)
         if required.issubset(header_map):
-            return candidate_row, header_map
+            return candidate_row, header_map, header_names
     raise RuntimeError("RAW 시트에서 필수 헤더('송장확인금액', '월')를 찾을 수 없습니다.")
 
 
@@ -1024,13 +1083,33 @@ def _cleanup_old_sheets(wb, protected_names: set[str]) -> None:
             pass
 
 
-def build_verp_pivots(config: Config) -> None:
-    """숨김 Excel에서 RAW 정리 및 메인/최종월 피벗테이블을 생성해 저장한다."""
-    logger.info("숨김 Excel에서 RAW / PV / 최종 월 PV 작업 시작")
+def _copy_file_with_retry(src: Path, dst: Path, timeout: int = 20) -> None:
+    """OneDrive 동기화 잠금에 대비해 재시도하며 완성 파일을 원본 경로로 복사한다."""
+    deadline = time.time() + timeout
+    last_error: Exception | None = None
+    while time.time() < deadline:
+        try:
+            shutil.copy2(src, dst)
+            return
+        except OSError as err:
+            last_error = err
+            time.sleep(1.0)
+    raise RuntimeError(
+        f"완성된 파일을 저장 경로에 덮어쓸 수 없습니다(파일이 열려 있거나 동기화 잠금 중): {dst}\n"
+        f"원인: {last_error}"
+    )
 
-    with _hidden_excel_session(config.export_file_path) as (excel, wb):
+
+def _create_pivots_in_workbook(work_file: Path, config: Config) -> str:
+    """로컬 작업 파일에서 RAW 정리 및 메인/최종월 피벗테이블을 생성해 저장한다."""
+    with _hidden_excel_session(work_file) as (excel, wb):
+        try:
+            excel.Calculation = XL_CALCULATION_MANUAL
+        except Exception:
+            pass
+
         raw_ws = _locate_raw_sheet(wb)
-        header_row, header_map = _detect_header(raw_ws)
+        header_row, header_map, header_names = _detect_header(raw_ws)
 
         amount_col = header_map[_normalize_name("송장확인금액")]
         month_col = header_map[_normalize_name("월")]
@@ -1066,7 +1145,7 @@ def build_verp_pivots(config: Config) -> None:
         source_data = f"'{escaped_raw}'!$A${header_row}:${last_col_letter}${last_row}"
         cache = wb.PivotCaches().Create(SourceType=XL_DATABASE, SourceData=source_data)
 
-        # 1) 메인 피벗 시트 ('pv')
+        # 1) 메인 피벗 시트 ('pv') - ManualUpdate로 일괄 배치 후 단일 갱신
         pv_ws = wb.Worksheets.Add(Before=raw_ws)
         pv_ws.Name = "pv"
         main_pivot = cache.CreatePivotTable(
@@ -1079,34 +1158,48 @@ def build_verp_pivots(config: Config) -> None:
             "RepeatAllLabels",
             "RefreshTable",
         )
-        _set_page_filter(main_pivot, ("자재 유형", "자재유형"), config.material_types)
-        _get_pivot_field(main_pivot, "자재 그룹").Orientation = XL_PAGE_FIELD
-        _get_pivot_field(main_pivot, "자재 그룹 내역").Orientation = XL_PAGE_FIELD
+        main_pivot.ManualUpdate = True
 
-        month_field = _get_pivot_field(main_pivot, "월")
+        _get_pivot_field(main_pivot, header_names, "자재 유형", "자재유형").Orientation = XL_PAGE_FIELD
+        _get_pivot_field(main_pivot, header_names, "자재 그룹").Orientation = XL_PAGE_FIELD
+        _get_pivot_field(main_pivot, header_names, "자재 그룹 내역").Orientation = XL_PAGE_FIELD
+
+        month_field = _get_pivot_field(main_pivot, header_names, "월")
         month_field.Orientation = XL_COLUMN_FIELD
         month_field.Position = 1
 
         for pos, names in enumerate((("자재",), ("내역",)), 1):
-            field_obj = _get_pivot_field(main_pivot, *names)
+            field_obj = _get_pivot_field(main_pivot, header_names, *names)
             field_obj.Orientation = XL_ROW_FIELD
             field_obj.Position = pos
 
         main_pivot.AddDataField(
-            _get_pivot_field(main_pivot, "송장확인수량"),
+            _get_pivot_field(main_pivot, header_names, "송장확인수량"),
             "합계 : 송장확인수량",
             XL_SUM,
         )
+        main_pivot.ManualUpdate = False
+
+        # ManualUpdate 커밋 후 최신 PivotTable 참조 재획득
+        main_pivot = pv_ws.PivotTables("PV_MAIN")
+        _flag_com_methods(
+            main_pivot, "RowAxisLayout", "RepeatAllLabels", "RefreshTable"
+        )
         _configure_pivot_layout(main_pivot, repeat_labels=True, row_grand=False)
+        _apply_page_filter_items(
+            _get_pivot_field(main_pivot, header_names, "자재 유형", "자재유형"),
+            config.material_types,
+        )
         main_pivot.DataFields(1).NumberFormat = "#,##0"
         main_pivot.RefreshTable()
 
         # 2) 최종 월 피벗 시트 ('pv_XX')
         latest_ws = wb.Worksheets.Add(After=pv_ws)
         latest_ws.Name = latest_sheet_name
+        latest_table_name = f"PV_MONTH_{latest_month:02d}"
         latest_pivot = cache.CreatePivotTable(
             TableDestination=latest_ws.Range("A4"),
-            TableName=f"PV_MONTH_{latest_month:02d}",
+            TableName=latest_table_name,
         )
         _flag_com_methods(
             latest_pivot,
@@ -1115,34 +1208,89 @@ def build_verp_pivots(config: Config) -> None:
             "RepeatAllLabels",
             "RefreshTable",
         )
-        _set_page_filter(latest_pivot, ("자재 유형", "자재유형"), config.material_types)
-        _get_pivot_field(latest_pivot, "자재 그룹 내역").Orientation = XL_PAGE_FIELD
+        latest_pivot.ManualUpdate = True
+
+        _get_pivot_field(latest_pivot, header_names, "자재 유형", "자재유형").Orientation = XL_PAGE_FIELD
+        _get_pivot_field(latest_pivot, header_names, "자재 그룹 내역").Orientation = XL_PAGE_FIELD
 
         for pos, names in enumerate(
             (("자재",), ("거래처내역", "거래처 내역"), ("내역",)), 1
         ):
-            field_obj = _get_pivot_field(latest_pivot, *names)
+            field_obj = _get_pivot_field(latest_pivot, header_names, *names)
             field_obj.Orientation = XL_ROW_FIELD
             field_obj.Position = pos
 
-        latest_month_field = _get_pivot_field(latest_pivot, "월")
-        _set_latest_month_only(latest_month_field, latest_month)
+        latest_month_field = _get_pivot_field(latest_pivot, header_names, "월")
+        latest_month_field.Orientation = XL_COLUMN_FIELD
+        latest_month_field.Position = 1
 
         latest_pivot.AddDataField(
-            _get_pivot_field(latest_pivot, "송장확인수량"),
+            _get_pivot_field(latest_pivot, header_names, "송장확인수량"),
             "합계 : 송장확인수량",
             XL_SUM,
         )
+        latest_pivot.ManualUpdate = False
+
+        latest_pivot = latest_ws.PivotTables(latest_table_name)
+        _flag_com_methods(
+            latest_pivot, "RowAxisLayout", "RepeatAllLabels", "RefreshTable"
+        )
         _configure_pivot_layout(latest_pivot, repeat_labels=True, row_grand=True)
+        _apply_page_filter_items(
+            _get_pivot_field(latest_pivot, header_names, "자재 유형", "자재유형"),
+            config.material_types,
+        )
+        _apply_latest_month_filter(
+            _get_pivot_field(latest_pivot, header_names, "월"),
+            latest_month,
+        )
         latest_pivot.DataFields(1).NumberFormat = "#,##0"
         latest_pivot.RefreshTable()
 
         for ws in (pv_ws, latest_ws, raw_ws):
             ws.Cells.EntireColumn.AutoFit()
 
+        try:
+            excel.Calculation = XL_CALCULATION_AUTOMATIC
+        except Exception:
+            pass
         excel.CalculateFull()
         wb.Save()
-        logger.info("RAW / pv / %s 생성 및 저장 완료", latest_sheet_name)
+        return latest_sheet_name
+
+
+def build_verp_pivots(config: Config) -> None:
+    """OneDrive 동기화 간섭을 피해 로컬 임시 폴더에서 피벗을 완성한 뒤 원본 경로에 반영한다."""
+    target_file = config.export_file_path
+    if not _is_file_unlocked(target_file):
+        raise RuntimeError(
+            "대상 Excel 파일이 현재 다른 곳에서 열려 있거나 잠겨 있습니다. "
+            f"파일을 닫은 뒤 다시 실행하세요.\n파일: {target_file}"
+        )
+
+    logger.info("로컬 임시 폴더에서 숨김 Excel 피벗 작업 시작 (OneDrive 간섭 차단)")
+    max_attempts = 2
+    for attempt in range(1, max_attempts + 1):
+        with tempfile.TemporaryDirectory(prefix="zmr007_work_") as tmp_dir:
+            work_file = Path(tmp_dir) / target_file.name
+            shutil.copy2(target_file, work_file)
+            try:
+                latest_sheet_name = _create_pivots_in_workbook(work_file, config)
+            except Exception as err:
+                if attempt < max_attempts and _is_transient_com_error(err):
+                    logger.warning(
+                        "일시적 Excel COM 오류 감지(시도 %d/%d) -> 2초 후 재시도합니다: %s",
+                        attempt,
+                        max_attempts,
+                        err,
+                    )
+                    time.sleep(2.0)
+                    continue
+                raise
+
+            _copy_file_with_retry(work_file, target_file, timeout=20)
+            logger.info("RAW / pv / %s 생성 및 저장 완료", latest_sheet_name)
+            return
 
 
 # ==================================================
