@@ -1,0 +1,13 @@
+ERROR - 작업 실패: (-2146827864, 'OLE error 0x800a01a8', None, None)
+Traceback (most recent call last):
+  File "C:\Users\7370\Downloads\zmr007_pv-main (1)\zmr007_pv-main\zmr007_gui.pyw", line 389, in _run_worker
+    result_file = run_pipeline(cfg)
+  File "C:\Users\7370\Downloads\zmr007_pv-main (1)\zmr007_pv-main\zmr007_pivot.py", line 1136, in run_pipeline
+    build_verp_pivots(config)
+    ~~~~~~~~~~~~~~~~~^^^^^^^^
+  File "C:\Users\7370\Downloads\zmr007_pv-main (1)\zmr007_pv-main\zmr007_pivot.py", line 1058, in build_verp_pivots
+    main_pivot.AddDataField(
+    ^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\7370\AppData\Local\Python\pythoncore-3.15-64\Lib\site-packages\win32com\client\dynamic.py", line 620, in __getattr__
+    ret = self._oleobj_.Invoke(retEntry.dispid, 0, invoke_type, 1)
+pywintypes.com_error: (-2146827864, 'OLE error 0x800a01a8', None, None)
