@@ -1,46 +1,118 @@
 # -*- coding: utf-8 -*-
-"""ZMR007 입고내역 집계표 SAP 자동 추출 및 Excel 피벗테이블 생성 스크립트."""
+"""ZMR007 입고내역 집계표 SAP 자동 추출 및 Excel 피벗테이블 생성 모듈."""
 
 from __future__ import annotations
 
 import gc
+import json
 import logging
 import os
 import re
 import subprocess
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Iterable, Iterator
 from urllib.parse import unquote
 
-import pythoncom
-import win32com.client
+try:
+    import pythoncom
+    import win32com.client
+
+    HAS_PYWIN32 = True
+except ImportError:
+    pythoncom = None
+    win32com = None
+    HAS_PYWIN32 = False
+
+
+# ==================================================
+# PATH / DEFAULT DETECTION
+# ==================================================
+SCRIPT_DIR = Path(__file__).resolve().parent
+CONFIG_FILE_PATH = SCRIPT_DIR / "zmr007_config.json"
+
+RELATIVE_ONEDRIVE_SUBPATH = Path(
+    r"APAC EA Proc. & Sust_ - General"
+    r"\DIRECT\05- Routine Calendar"
+    r"\08. Closing Routine"
+    r"\입고내역 집계표 (ZMR007)"
+)
+
+
+def default_previous_month(today: date | None = None) -> str:
+    """기본 조회 월(전월 YYYY-MM)을 반환한다."""
+    ref = today or date.today()
+    if ref.month == 1:
+        return f"{ref.year - 1}-12"
+    return f"{ref.year}-{ref.month - 1:02d}"
+
+
+def default_current_month(today: date | None = None) -> str:
+    """당월(YYYY-MM)을 반환한다."""
+    ref = today or date.today()
+    return f"{ref.year}-{ref.month:02d}"
+
+
+def detect_saplogon_path() -> Path:
+    """32비트/64비트 SAP GUI 설치 경로에서 saplogon.exe를 자동 탐색한다."""
+    candidates = [
+        Path(r"C:\Program Files (x86)\SAP\FrontEnd\SAPgui\saplogon.exe"),
+        Path(r"C:\Program Files\SAP\FrontEnd\SAPGUI\saplogon.exe"),
+        Path(r"C:\Program Files\SAP\FrontEnd\SAPgui\saplogon.exe"),
+        Path(r"C:\Program Files (x86)\SAP\FrontEnd\SAPGUI\saplogon.exe"),
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    return candidates[0]
+
+
+def detect_default_output_path() -> Path:
+    """현재 사용자의 OneDrive 경로를 자동 탐색하고, 없으면 문서 폴더를 반환한다."""
+    onedrive_roots: list[Path] = []
+    for env_key in ("OneDriveCommercial", "OneDrive"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            onedrive_roots.append(Path(raw))
+
+    home = Path.home()
+    onedrive_roots.append(home / "OneDrive - Anheuser-Busch InBev")
+
+    # 1) 기존 팀 공유 폴더 경로가 이미 존재하는 경우 우선 선택
+    for root in onedrive_roots:
+        candidate = root / RELATIVE_ONEDRIVE_SUBPATH
+        if candidate.exists():
+            return candidate
+
+    # 2) OneDrive 루트가 존재하면 하위 경로 제안
+    for root in onedrive_roots:
+        if root.exists():
+            return root / RELATIVE_ONEDRIVE_SUBPATH
+
+    # 3) OneDrive 미사용 PC용 안전 기본값
+    return home / "Documents" / "ZMR007"
 
 
 # ==================================================
 # CONFIG
 # ==================================================
+PERIOD_PATTERN = re.compile(r"^\d{4}-\d{2}$")
+
+
 @dataclass(frozen=True)
 class Config:
-    saplogon_path: Path = Path(
-        r"C:\Program Files (x86)\SAP\FrontEnd\SAPgui\saplogon.exe"
-    )
+    saplogon_path: Path = field(default_factory=detect_saplogon_path)
     sap_system_name: str = "ERP Production System [PRD]"
     tcode: str = "ZMR007"
     plant_low: str = "1000"
     plant_high: str = "1000"
-    period_low: str = "2026-01"
-    period_high: str = "2026-01"
+    period_low: str = field(default_factory=default_previous_month)
+    period_high: str = field(default_factory=default_previous_month)
     material_types: tuple[str, ...] = ("VERP",)
-    base_output_path: Path = Path(
-        r"C:\Users\7370\OneDrive - Anheuser-Busch InBev"
-        r"\APAC EA Proc. & Sust_ - General"
-        r"\DIRECT\05- Routine Calendar"
-        r"\08. Closing Routine"
-        r"\입고내역 집계표 (ZMR007)"
-    )
+    base_output_path: Path = field(default_factory=detect_default_output_path)
 
     # Timeout settings (seconds)
     sap_close_timeout: int = 20
@@ -68,8 +140,122 @@ class Config:
         month = int(match.group(2))
         return month if 1 <= month <= 12 else None
 
+    def to_dict(self) -> dict:
+        return {
+            "saplogon_path": str(self.saplogon_path),
+            "sap_system_name": self.sap_system_name,
+            "tcode": self.tcode,
+            "plant_low": self.plant_low,
+            "plant_high": self.plant_high,
+            "period_low": self.period_low,
+            "period_high": self.period_high,
+            "material_types": list(self.material_types),
+            "base_output_path": str(self.base_output_path),
+        }
 
-DEFAULT_CONFIG = Config()
+    @classmethod
+    def from_dict(cls, data: dict) -> Config:
+        defaults = cls()
+        raw_materials = data.get("material_types", defaults.material_types)
+        if isinstance(raw_materials, str):
+            materials = tuple(
+                item.strip() for item in raw_materials.split(",") if item.strip()
+            )
+        else:
+            materials = tuple(
+                str(item).strip() for item in raw_materials if str(item).strip()
+            )
+
+        sap_path = Path(data.get("saplogon_path") or defaults.saplogon_path)
+        if not sap_path.is_file():
+            detected_sap = detect_saplogon_path()
+            if detected_sap.is_file():
+                sap_path = detected_sap
+
+        return cls(
+            saplogon_path=sap_path,
+            sap_system_name=str(
+                data.get("sap_system_name") or defaults.sap_system_name
+            ).strip(),
+            tcode=str(data.get("tcode") or defaults.tcode).strip(),
+            plant_low=str(data.get("plant_low") or defaults.plant_low).strip(),
+            plant_high=str(data.get("plant_high") or defaults.plant_high).strip(),
+            period_low=str(data.get("period_low") or defaults.period_low).strip(),
+            period_high=str(data.get("period_high") or defaults.period_high).strip(),
+            material_types=materials or ("VERP",),
+            base_output_path=Path(
+                data.get("base_output_path") or defaults.base_output_path
+            ),
+        )
+
+
+def load_config(config_path: Path = CONFIG_FILE_PATH) -> Config:
+    """저장된 JSON 설정을 불러오며, 없으면 현재 PC 환경 기준 기본값을 반환한다."""
+    if config_path.is_file():
+        try:
+            data = json.loads(config_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return Config.from_dict(data)
+        except Exception as err:
+            logger.warning("설정 파일 읽기 실패(기본값 사용): %s", err)
+    return Config()
+
+
+def save_config(config: Config, config_path: Path = CONFIG_FILE_PATH) -> None:
+    """현재 설정을 JSON 파일로 저장한다."""
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(
+        json.dumps(config.to_dict(), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def validate_config(config: Config) -> list[str]:
+    """실행 전 입력값 및 PC 환경을 점검해 오류 목록을 반환한다."""
+    errors: list[str] = []
+
+    if not HAS_PYWIN32:
+        errors.append(
+            "pywin32 패키지가 설치되어 있지 않습니다. "
+            "터미널에서 'pip install pywin32'를 실행한 뒤 다시 시도하세요."
+        )
+
+    if not PERIOD_PATTERN.fullmatch(config.period_low):
+        errors.append(f"조회 시작월 형식이 올바르지 않습니다 (YYYY-MM): {config.period_low}")
+    if not PERIOD_PATTERN.fullmatch(config.period_high):
+        errors.append(f"조회 종료월 형식이 올바르지 않습니다 (YYYY-MM): {config.period_high}")
+
+    if (
+        PERIOD_PATTERN.fullmatch(config.period_low)
+        and PERIOD_PATTERN.fullmatch(config.period_high)
+    ):
+        low_month = int(config.period_low.split("-")[1])
+        high_month = int(config.period_high.split("-")[1])
+        if not (1 <= low_month <= 12) or not (1 <= high_month <= 12):
+            errors.append("조회 월은 01~12 사이여야 합니다.")
+        elif config.period_low > config.period_high:
+            errors.append("조회 시작월이 종료월보다 클 수 없습니다.")
+
+    if not config.plant_low or not config.plant_high:
+        errors.append("플랜트(LOW / HIGH)를 입력하세요.")
+
+    if not str(config.base_output_path).strip():
+        errors.append("저장 폴더 경로를 지정하세요.")
+
+    target_exists = (
+        config.export_file_path.is_file() and config.export_file_path.stat().st_size > 0
+    )
+    if not target_exists:
+        if not config.saplogon_path.is_file():
+            errors.append(
+                f"SAP Logon 실행 파일을 찾을 수 없습니다: {config.saplogon_path}"
+            )
+        if not config.sap_system_name:
+            errors.append("SAP 시스템명을 입력하세요.")
+        if not config.tcode:
+            errors.append("T-Code를 입력하세요.")
+
+    return errors
 
 
 # ==================================================
@@ -87,12 +273,22 @@ XL_REPEAT_LABELS = 2
 
 PIVOT_SHEET_PATTERN = re.compile(r"^pv(_\d{2})?$", re.IGNORECASE)
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="[%(asctime)s] %(levelname)s - %(message)s",
-    datefmt="%H:%M:%S",
-)
 logger = logging.getLogger("zmr007")
+if not logger.handlers:
+    _console_handler = logging.StreamHandler()
+    _console_handler.setFormatter(
+        logging.Formatter("[%(asctime)s] %(levelname)s - %(message)s", "%H:%M:%S")
+    )
+    logger.addHandler(_console_handler)
+    logger.setLevel(logging.INFO)
+
+
+def _ensure_pywin32() -> None:
+    if not HAS_PYWIN32:
+        raise RuntimeError(
+            "pywin32 패키지가 설치되어 있지 않습니다. "
+            "'pip install pywin32' 설치 후 다시 실행하세요."
+        )
 
 
 # ==================================================
@@ -110,6 +306,7 @@ def _is_process_running(image_name: str) -> bool:
 
 def close_existing_sap_sessions(timeout: int = 20) -> None:
     """기존 SAP GUI 세션을 정상 종료 시도 후, 잔여 프로세스를 강제 종료한다."""
+    _ensure_pywin32()
     logger.info("기존 SAP 세션 정리 시작")
 
     try:
@@ -165,6 +362,7 @@ def close_existing_sap_sessions(timeout: int = 20) -> None:
 
 def connect_sap(config: Config):
     """SAP Logon을 새로 실행하고 대상 시스템에 연결된 세션을 반환한다."""
+    _ensure_pywin32()
     if not config.saplogon_path.is_file():
         raise FileNotFoundError(
             f"SAP Logon 실행 파일을 찾을 수 없습니다: {config.saplogon_path}"
@@ -184,7 +382,10 @@ def connect_sap(config: Config):
             time.sleep(1)
 
     if application is None:
-        raise RuntimeError("SAP GUI Scripting Engine 연결 실패")
+        raise RuntimeError(
+            "SAP GUI Scripting Engine 연결 실패. "
+            "SAP GUI 옵션에서 '스크립팅 사용'이 켜져 있는지 확인하세요."
+        )
 
     connection = application.OpenConnection(config.sap_system_name, True)
     logger.info("SAP 로그인 대기: %s", config.sap_system_name)
@@ -288,6 +489,41 @@ def _fill_material_types(session, material_types: Iterable[str]) -> None:
     session.findById("wnd[1]/tbar[0]/btn[8]").press()
 
 
+def _wait_for_sap_save_dialog(session, timeout: int = 30) -> None:
+    """스프레드시트 형식 선택 팝업이 중간에 뜨면 자동 확인 후 저장 경로 창을 대기한다."""
+    deadline = time.time() + timeout
+    confirmed_format_popup = False
+
+    while time.time() < deadline:
+        try:
+            if not session.Busy:
+                try:
+                    session.findById("wnd[1]/usr/ctxtDY_PATH")
+                    return
+                except Exception:
+                    pass
+
+                # '항상 선택한 형식 사용'이 해제된 PC에서 뜨는 스프레드시트 선택 창 처리
+                if not confirmed_format_popup:
+                    for format_ctrl in (
+                        "wnd[1]/usr/cmbG_LISTBOX",
+                        "wnd[1]/usr/radRB_OTHERS",
+                    ):
+                        try:
+                            session.findById(format_ctrl)
+                            session.findById("wnd[1]/tbar[0]/btn[0]").press()
+                            confirmed_format_popup = True
+                            logger.info("스프레드시트 형식 선택 팝업 자동 확인")
+                            break
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+        time.sleep(0.5)
+
+    raise RuntimeError("SAP 파일 저장 경로 대화상자(DY_PATH)를 찾지 못했습니다.")
+
+
 def download_zmr007(session, config: Config) -> None:
     """ZMR007을 조회하고 ALV 결과를 지정 경로의 Excel 파일로 내보낸다."""
     session.findById("wnd[0]").maximize()
@@ -315,7 +551,7 @@ def download_zmr007(session, config: Config) -> None:
     time.sleep(0.5)
     alv.selectContextMenuItem("&XXL")
 
-    wait_for_sap_control(session, "wnd[1]/usr/ctxtDY_PATH", timeout=30)
+    _wait_for_sap_save_dialog(session, timeout=30)
     config.base_output_path.mkdir(parents=True, exist_ok=True)
     session.findById("wnd[1]/usr/ctxtDY_PATH").text = str(config.base_output_path)
     session.findById("wnd[1]/usr/ctxtDY_FILENAME").text = config.export_filename
@@ -365,6 +601,7 @@ def _close_workbook_safely(wb) -> bool:
 
 def close_open_workbook_anywhere(target_file: Path) -> bool:
     """실행 중인 모든 Excel 인스턴스(ROT 포함)에서 대상 통합문서를 찾아 닫는다."""
+    _ensure_pywin32()
     target_name = target_file.name.lower()
     target_path = os.path.normcase(str(target_file.resolve()))
     closed = False
@@ -479,7 +716,6 @@ def wait_for_export_and_close_excel(config: Config) -> None:
     logger.info("파일 잠금 해제 확인 중")
     unlock_deadline = time.time() + config.file_unlock_timeout
     while time.time() < unlock_deadline:
-        # 혹시 지연 실행으로 Excel이 뒤늦게 열렸다면 다시 닫기
         close_open_workbook_anywhere(target_file)
         if _is_file_unlocked(target_file):
             logger.info("파일 잠금 해제 확인 완료")
@@ -495,6 +731,7 @@ def wait_for_export_and_close_excel(config: Config) -> None:
 @contextmanager
 def _hidden_excel_session(file_path: Path) -> Iterator[tuple]:
     """격리된 숨김 Excel 인스턴스로 통합문서를 열고, 종료 시 안전하게 정리한다."""
+    _ensure_pywin32()
     pythoncom.CoInitialize()
     excel = None
     wb = None
@@ -559,46 +796,46 @@ def _normalize_name(value: object) -> str:
 def _get_pivot_field(pivot, *candidate_names: str):
     wanted = {_normalize_name(name) for name in candidate_names}
     for idx in range(1, pivot.PivotFields().Count + 1):
-        field = pivot.PivotFields(idx)
-        if _normalize_name(field.Name) in wanted:
-            return field
+        field_obj = pivot.PivotFields(idx)
+        if _normalize_name(field_obj.Name) in wanted:
+            return field_obj
     raise RuntimeError(f"피벗 필드를 찾을 수 없습니다: {candidate_names}")
 
 
 def _set_page_filter(pivot, field_names: tuple[str, ...], item_names: tuple[str, ...]):
-    field = _get_pivot_field(pivot, *field_names)
-    field.Orientation = XL_PAGE_FIELD
-    field.ClearAllFilters()
+    field_obj = _get_pivot_field(pivot, *field_names)
+    field_obj.Orientation = XL_PAGE_FIELD
+    field_obj.ClearAllFilters()
 
     targets = [str(name).strip().upper() for name in item_names if str(name).strip()]
     if not targets:
-        return field
+        return field_obj
 
     available: dict[str, str] = {}
-    for idx in range(1, field.PivotItems().Count + 1):
-        actual_name = str(field.PivotItems(idx).Name)
+    for idx in range(1, field_obj.PivotItems().Count + 1):
+        actual_name = str(field_obj.PivotItems(idx).Name)
         available[actual_name.strip().upper()] = actual_name
 
     matched = [available[t] for t in targets if t in available]
     if not matched:
         logger.warning(
-            "필터 항목 없음 - %s: %s (전체 항목 유지)", field.Name, item_names
+            "필터 항목 없음 - %s: %s (전체 항목 유지)", field_obj.Name, item_names
         )
-        return field
+        return field_obj
 
     if len(matched) == 1:
-        field.CurrentPage = matched[0]
+        field_obj.CurrentPage = matched[0]
     else:
-        field.EnableMultiplePageItems = True
+        field_obj.EnableMultiplePageItems = True
         matched_set = set(matched)
-        for idx in range(1, field.PivotItems().Count + 1):
-            item = field.PivotItems(idx)
+        for idx in range(1, field_obj.PivotItems().Count + 1):
+            item = field_obj.PivotItems(idx)
             try:
                 item.Visible = str(item.Name) in matched_set
             except Exception:
                 pass
 
-    return field
+    return field_obj
 
 
 def _set_latest_month_only(month_field, latest_month: int) -> None:
@@ -692,7 +929,6 @@ def _determine_latest_month(
             year_col = header_map[_normalize_name(year_key)]
             break
 
-    # 연도 컬럼이 있으면 (연도, 월) 기준으로 연도 경계(12월 -> 1월)까지 정확히 판별
     if year_col is not None:
         years_raw = _read_column_values(raw_ws, data_start_row, last_row, year_col)
         valid_ym: list[tuple[int, int]] = []
@@ -719,7 +955,6 @@ def _determine_latest_month(
     if not valid_months:
         raise RuntimeError("RAW 데이터에서 유효한 월(1~12)을 찾을 수 없습니다.")
 
-    # 연도 컬럼이 없고 설정된 종료 월이 실제 데이터에 존재하면 해당 월을 우선 사용
     if config.period_high_month in valid_months:
         return config.period_high_month
 
@@ -764,7 +999,6 @@ def build_verp_pivots(config: Config) -> None:
 
         data_start_row = header_row + 1
         last_col = raw_ws.Cells(header_row, raw_ws.Columns.Count).End(XL_TO_LEFT).Column
-        # 월 컬럼 기준으로 실제 데이터 마지막 행을 산출(하단 요약행 중복 합산 방지)
         last_row = raw_ws.Cells(raw_ws.Rows.Count, month_col).End(XL_UP).Row
 
         if last_row < data_start_row:
@@ -805,9 +1039,9 @@ def build_verp_pivots(config: Config) -> None:
         month_field.Position = 1
 
         for pos, names in enumerate((("자재",), ("내역",)), 1):
-            field = _get_pivot_field(main_pivot, *names)
-            field.Orientation = XL_ROW_FIELD
-            field.Position = pos
+            field_obj = _get_pivot_field(main_pivot, *names)
+            field_obj.Orientation = XL_ROW_FIELD
+            field_obj.Position = pos
 
         main_pivot.AddDataField(
             _get_pivot_field(main_pivot, "송장확인수량"),
@@ -831,9 +1065,9 @@ def build_verp_pivots(config: Config) -> None:
         for pos, names in enumerate(
             (("자재",), ("거래처내역", "거래처 내역"), ("내역",)), 1
         ):
-            field = _get_pivot_field(latest_pivot, *names)
-            field.Orientation = XL_ROW_FIELD
-            field.Position = pos
+            field_obj = _get_pivot_field(latest_pivot, *names)
+            field_obj.Orientation = XL_ROW_FIELD
+            field_obj.Position = pos
 
         latest_month_field = _get_pivot_field(latest_pivot, "월")
         _set_latest_month_only(latest_month_field, latest_month)
@@ -856,35 +1090,49 @@ def build_verp_pivots(config: Config) -> None:
 
 
 # ==================================================
-# MAIN
+# PIPELINE ENTRYPOINT (THREAD-SAFE COM)
 # ==================================================
-def main(config: Config = DEFAULT_CONFIG) -> None:
-    logger.info("========================================")
-    logger.info("ZMR007 AUTOMATION START")
-    logger.info("========================================")
+def run_pipeline(config: Config) -> Path:
+    """전체 파이프라인(SAP 추출 + 자동 열린 Excel 종료 + 피벗 생성)을 실행한다."""
+    errors = validate_config(config)
+    if errors:
+        raise ValueError("\n".join(errors))
 
-    config.base_output_path.mkdir(parents=True, exist_ok=True)
-    target_file = config.export_file_path
+    _ensure_pywin32()
+    pythoncom.CoInitialize()
+    try:
+        logger.info("========================================")
+        logger.info("ZMR007 AUTOMATION START")
+        logger.info("========================================")
 
-    if target_file.is_file() and target_file.stat().st_size > 0:
-        logger.info("동일 이름의 기존 파일 발견 -> SAP 조회 생략, 피벗 작업만 진행합니다.")
-        logger.info("대상 파일: %s", target_file)
-    else:
-        # 0바이트 잔여 파일이 남아 있으면 SAP 덮어쓰기 팝업 방지를 위해 선삭제
-        if target_file.exists():
-            logger.warning("0바이트 불완전 파일 삭제 후 재추출: %s", target_file)
-            target_file.unlink()
+        config.base_output_path.mkdir(parents=True, exist_ok=True)
+        target_file = config.export_file_path
 
-        logger.info("기존 파일 없음 -> SAP 재시작 후 조회/추출을 진행합니다.")
-        session = connect_sap(config)
-        download_zmr007(session, config)
-        wait_for_export_and_close_excel(config)
+        if target_file.is_file() and target_file.stat().st_size > 0:
+            logger.info("동일 이름의 기존 파일 발견 -> SAP 조회 생략, 피벗 작업만 진행합니다.")
+            logger.info("대상 파일: %s", target_file)
+        else:
+            if target_file.exists():
+                logger.warning("0바이트 불완전 파일 삭제 후 재추출: %s", target_file)
+                target_file.unlink()
 
-    build_verp_pivots(config)
+            logger.info("기존 파일 없음 -> SAP 재시작 후 조회/추출을 진행합니다.")
+            session = connect_sap(config)
+            download_zmr007(session, config)
+            wait_for_export_and_close_excel(config)
 
-    logger.info("========================================")
-    logger.info("작업 완료 (결과 파일은 열지 않음): %s", target_file)
-    logger.info("========================================")
+        build_verp_pivots(config)
+
+        logger.info("========================================")
+        logger.info("작업 완료 (결과 파일은 열지 않음): %s", target_file)
+        logger.info("========================================")
+        return target_file
+    finally:
+        pythoncom.CoUninitialize()
+
+
+def main(config: Config | None = None) -> None:
+    run_pipeline(config or load_config())
 
 
 if __name__ == "__main__":
